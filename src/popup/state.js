@@ -1,58 +1,4 @@
-function normalizeHost(hostname) {
-  return String(hostname ?? "").trim().toLowerCase().replace(/\.$/, "");
-}
-
-function getMatchKey(hostname) {
-  return normalizeHost(hostname).replace(/^www\./, "");
-}
-
-function tryGetHostname(url) {
-  if (!url) {
-    return "";
-  }
-
-  try {
-    return normalizeHost(new URL(url).hostname);
-  } catch {
-    return "";
-  }
-}
-
-function normalizePathPrefix(value) {
-  const raw = String(value ?? "").trim();
-
-  if (!raw || raw === "/") {
-    return "";
-  }
-
-  let path = raw;
-
-  try {
-    path = new URL(raw).pathname || "/";
-  } catch {
-    if (!path.startsWith("/")) {
-      path = `/${path}`;
-    }
-  }
-
-  if (!path.startsWith("/")) {
-    path = `/${path}`;
-  }
-
-  return path.replace(/\/+$/, "") || "";
-}
-
-function tryGetPathname(url) {
-  if (!url) {
-    return "";
-  }
-
-  try {
-    return normalizePathPrefix(new URL(url).pathname);
-  } catch {
-    return "";
-  }
-}
+import { findRuleByTarget, tryGetHostname, tryGetPathname } from "../routing.js";
 
 function getProxyById(proxies, id) {
   if (!id) {
@@ -68,60 +14,6 @@ function getDefaultProxy(proxies, defaultProxyId) {
 
 function getEffectiveProxy(proxies, defaultProxyId, rule) {
   return getProxyById(proxies, rule?.proxyId) ?? getDefaultProxy(proxies, defaultProxyId);
-}
-
-function matchesRulePath(sitePath, pathPrefix) {
-  const normalizedSitePath = normalizePathPrefix(sitePath);
-  const normalizedPrefix = normalizePathPrefix(pathPrefix);
-
-  if (!normalizedPrefix) {
-    return true;
-  }
-
-  return (
-    normalizedSitePath === normalizedPrefix ||
-    normalizedSitePath.startsWith(`${normalizedPrefix}/`)
-  );
-}
-
-function compareRuleSpecificity(left, right) {
-  return (right.pathPrefix?.length ?? 0) - (left.pathPrefix?.length ?? 0);
-}
-
-function matchesRuleHost(siteHost, ruleHost) {
-  const siteKey = getMatchKey(siteHost);
-  const ruleKey = getMatchKey(ruleHost);
-
-  if (!siteKey || !ruleKey) {
-    return false;
-  }
-
-  return siteKey === ruleKey || siteKey.endsWith(`.${ruleKey}`);
-}
-
-function findMatchingRuleForTab(rules, tabContexts, tabId) {
-  const tabContext = tabContexts[String(tabId)] ?? {};
-  const siteHost = normalizeHost(tabContext.siteHost);
-  const sitePath = normalizePathPrefix(tabContext.sitePath);
-
-  if (!siteHost) {
-    return null;
-  }
-
-  return (
-    rules
-      .filter((rule) => {
-      if (!rule.enabled || !rule.matchHost) {
-        return false;
-      }
-
-      return (
-        matchesRuleHost(siteHost, rule.matchHost) &&
-        matchesRulePath(sitePath, rule.pathPrefix)
-      );
-    })
-      .sort(compareRuleSpecificity)[0] ?? null
-  );
 }
 
 function resolveRule(rule, proxies, defaultProxyId) {
@@ -143,15 +35,13 @@ export function resolveViewModel(rawState, activeTab) {
     enabled,
     lastProxyError,
     tabHosts,
-    tabContexts,
     proxyChecks = {}
   } = rawState;
 
   const activeTabId = activeTab?.id ?? null;
   const activeHostname = tryGetHostname(activeTab?.url);
   const activePathname = tryGetPathname(activeTab?.url);
-  const activeRule =
-    activeTabId != null ? findMatchingRuleForTab(rules, tabContexts, activeTabId) : null;
+  const activeRule = findRuleByTarget(rules, activeHostname, activePathname);
   const activeProxy = activeRule
     ? getEffectiveProxy(proxies, defaultProxyId, activeRule)
     : getDefaultProxy(proxies, defaultProxyId);

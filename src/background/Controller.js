@@ -1,128 +1,103 @@
-import { getState, saveState, patchState, tryGetHostname } from "./store.js";
+import { getState, saveState, patchState } from "./store.js";
+import { tryGetHostname } from "../routing.js";
 import * as ProxyService from "./ProxyService.js";
 import * as SiteRouter from "./SiteRouter.js";
 
-export function registerBrowserListeners() {
-  // Сбор хостов для подсказок в UI (лёгкий, с лимитом внутри SiteRouter)
-  browser.webRequest.onBeforeRequest.addListener(
-    (details) => {
-      SiteRouter.onRequestSeen(details.tabId, details.url, details.type);
-    },
-    {
-      urls: ["<all_urls>"],
-      // Собираем только то, что реально полезно для подсказок.
-      // Картинки/шрифты/медиа почти никогда не нужны в UI.
-      types: ["main_frame", "sub_frame", "xmlhttprequest", "script", "websocket", "other"]
-    }
-  );
+const pendingProxyAuth = new Map();
 
-  browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status === "loading" && tab?.url) {
-      SiteRouter.onTabNavigated(tabId, tab.url);
+function routeThrough(request, proxy, test = false) {
+  const info = ProxyService.buildProxyInfo(proxy);
+  if ((info.type === "http" || info.type === "https") && proxy.authEnabled) {
+    // Resolve credentials only when Firefox challenges this exact request.
+    pendingProxyAuth.set(request.requestId, { profile: new WeakRef(proxy), test });
+  }
+  return [info, null];
+}
+
+function onAuthRequired(details) {
+  if (details.isProxy !== true) return {};
+  const selected = pendingProxyAuth.get(details.requestId);
+  const proxy = selected?.profile.deref();
+  if (!proxy) return {};
+
+  const active = selected.test
+    ? ProxyService.getProxyForTestRequest(details)
+    : getState().enabled && ProxyService.getById(proxy.id);
+  if (active !== proxy || typeof details.challenger?.host !== "string" ||
+      details.challenger.host.toLowerCase() !== proxy.host.toLowerCase() ||
+      details.challenger.port !== proxy.port) {
+    return {};
+  }
+
+  pendingProxyAuth.delete(details.requestId);
+  const credentials = ProxyService.getAuthCredentials(proxy);
+  return credentials ? { authCredentials: credentials } : {};
+}
+
+export function registerBrowserListeners(ready) {
+  const allUrls = { urls: ["<all_urls>"] };
+  browser.webRequest.onBeforeRequest.addListener(SiteRouter.onRequestSeen, {
+    ...allUrls,
+    types: ["main_frame", "sub_frame", "xmlhttprequest", "script", "websocket", "other"]
+  });
+  browser.tabs.onUpdated.addListener((tabId, change, tab) => {
+    if (change.url || (change.status === "loading" && tab?.url)) {
+      SiteRouter.onTabNavigated(tabId, change.url ?? tab.url);
     }
   });
+  browser.tabs.onRemoved.addListener(SiteRouter.onTabClosed);
 
-  browser.tabs.onRemoved.addListener((tabId) => {
-    SiteRouter.onTabClosed(tabId);
-  });
+  browser.proxy.onRequest.addListener(async request => {
+    await ready;
+    pendingProxyAuth.delete(request.requestId);
+    const testProxy = ProxyService.getProxyForTestRequest(request);
+    if (testProxy) return routeThrough(request, testProxy, true);
 
-  // Единственный слушатель proxy.onRequest
-  browser.proxy.onRequest.addListener(
-    (requestInfo) => {
-      // 1. Тестовый запрос прокси
-      const testProxy = ProxyService.getProxyForTestUrl(requestInfo.url);
-      if (testProxy) {
-        return ProxyService.buildProxyInfo(testProxy);
-      }
+    if (!getState().enabled || !ProxyService.hasConfigured() || !tryGetHostname(request.url)) {
+      return { type: "direct" };
+    }
 
-      const state = getState();
+    let rule;
+    if (request.type === "main_frame") {
+      rule = SiteRouter.findMatchingRuleForUrl(request.url);
+    } else if (request.tabId >= 0) {
+      rule = await SiteRouter.findMatchingRule(request.tabId);
+    }
+    if (!rule || !getState().enabled) return { type: "direct" };
 
-      // 2. Быстрые early-exit (самое важное для производительности)
-      if (!state.enabled || !ProxyService.hasConfigured()) {
-        return { type: "direct" };
-      }
+    const proxy = ProxyService.getEffectiveForRule(rule);
+    if (!proxy) return { type: "direct" };
+    if (request.type === "main_frame" && !request.incognito) {
+      patchState({
+        lastProxyDecision: {
+          scope: "rule",
+          url: request.url,
+          tabId: request.tabId,
+          proxyType: proxy.type,
+          proxyHost: proxy.host,
+          proxyPort: proxy.port,
+          matchedRuleHost: rule.matchHost,
+          at: Date.now()
+        },
+        lastProxyError: ""
+      });
+    }
+    return routeThrough(request, proxy);
+  }, allUrls);
 
-      if (!tryGetHostname(requestInfo.url)) {
-        return { type: "direct" };
-      }
-
-      // 3. Поиск правила
-      let rule = null;
-
-      if (requestInfo.type === "main_frame") {
-        rule = SiteRouter.findMatchingRuleForUrl(requestInfo.url);
-      } else if (requestInfo.tabId >= 0) {
-        rule = SiteRouter.findMatchingRule(requestInfo.tabId);
-
-        // fallback на случай гонки (очень ранние sub-resources)
-        if (!rule) {
-          rule = SiteRouter.findMatchingRuleForUrl(requestInfo.url);
-        }
-      }
-
-      if (!rule) {
-        return { type: "direct" };
-      }
-
-      const effectiveProxy = ProxyService.getEffectiveForRule(rule);
-      const proxyInfo = ProxyService.buildProxyInfo(effectiveProxy);
-
-      // 4. lastProxyDecision обновляем ТОЛЬКО для main_frame
-      //    (иначе на YouTube будет тысячи patchState в секунду)
-      if (requestInfo.type === "main_frame") {
-        patchState({
-          lastProxyDecision: {
-            scope: "rule",
-            url: requestInfo.url,
-            tabId: requestInfo.tabId,
-            proxyType: proxyInfo.type,
-            proxyHost: proxyInfo.host ?? "",
-            proxyPort: proxyInfo.port ?? 0,
-            matchedRuleHost: rule.matchHost ?? "",
-            at: Date.now()
-          },
-          lastProxyError: ""
-        });
-      }
-
-      return proxyInfo;
-    },
-    { urls: ["<all_urls>"] }
-  );
-
-  browser.webRequest.onAuthRequired.addListener(
-    (details) => {
-      const testProxy = ProxyService.getProxyForTestUrl(details.url);
-      if (testProxy) {
-        const credentials = ProxyService.getAuthCredentials(testProxy);
-        return credentials ? { authCredentials: credentials } : {};
-      }
-
-      const state = getState();
-      if (!details.isProxy || !state.enabled || !ProxyService.hasConfigured()) {
-        return {};
-      }
-
-      const rule = details.tabId >= 0 ? SiteRouter.findMatchingRule(details.tabId) : null;
-      const proxy = ProxyService.getEffectiveForRule(rule);
-      const credentials = ProxyService.getAuthCredentials(proxy);
-
-      return credentials ? { authCredentials: credentials } : {};
-    },
-    { urls: ["<all_urls>"] },
-    ["blocking"]
-  );
-
-  browser.proxy.onError.addListener((error) => {
-    patchState({
-      lastProxyError: error?.message ?? "Unknown proxy error"
-    });
+  browser.webRequest.onAuthRequired.addListener(onAuthRequired, allUrls, ["blocking"]);
+  const forget = ({ requestId }) => { pendingProxyAuth.delete(requestId); };
+  browser.webRequest.onBeforeRedirect.addListener(forget, allUrls);
+  browser.webRequest.onCompleted.addListener(forget, allUrls);
+  browser.webRequest.onErrorOccurred.addListener(forget, allUrls);
+  browser.proxy.onError.addListener(error => {
+    patchState({ lastProxyError: error?.message ?? "Unknown proxy error" });
   });
 }
 
-export function registerMessageListener() {
+export function registerMessageListener(ready) {
   browser.runtime.onMessage.addListener((message) => {
-    return handleMessage(message).catch((error) => {
+    return ready.then(() => handleMessage(message)).catch((error) => {
       throw new Error(error?.message ?? "Unknown error");
     });
   });
@@ -135,6 +110,11 @@ async function handleMessage(message) {
 
     case "extension:setEnabled":
       patchState({ enabled: Boolean(message.payload?.enabled) });
+      if (!getState().enabled) {
+        for (const [id, entry] of pendingProxyAuth) {
+          if (!entry.test) pendingProxyAuth.delete(id);
+        }
+      }
       await saveState();
       return getState();
 
@@ -169,7 +149,7 @@ async function handleMessage(message) {
     }
 
     case "rule:addManual":
-      await SiteRouter.addManualRule(message.payload?.value);
+      await SiteRouter.addManualRules([message.payload?.value]);
       return getState();
 
     case "rule:addTemplate":

@@ -1,3 +1,5 @@
+import { normalizeHost, normalizePathPrefix } from "../routing.js";
+
 const STORAGE_KEY = "proxy-browser-state";
 
 export const DEFAULT_STATE = {
@@ -8,8 +10,7 @@ export const DEFAULT_STATE = {
   lastProxyError: "",
   lastProxyDecision: null,
   rules: [],
-  tabHosts: {},
-  tabContexts: {}
+  tabHosts: {}
 };
 
 let state = cloneState(DEFAULT_STATE);
@@ -32,17 +33,36 @@ export function patchState(patch) {
 
 export async function loadState() {
   const stored = await browser.storage.local.get(STORAGE_KEY);
-  state = migrateState(stored[STORAGE_KEY]);
+  const raw = stored[STORAGE_KEY];
+  state = { ...migrateState(raw), tabHosts: state.tabHosts };
+  // Remove legacy passwords and browsing diagnostics from disk on upgrade.
+  if (raw && (raw.proxy || raw.tabHosts || raw.tabContexts || "lastProxyDecision" in raw ||
+      raw.proxies?.some(proxy => "password" in proxy))) {
+    saveState().catch(error => {
+      patchState({ lastProxyError: browser.i18n.getMessage("migrationWriteFailed") });
+      console.error(error);
+    });
+  }
 }
 
 export async function saveState() {
-  await browser.storage.local.set({ [STORAGE_KEY]: state });
+  const { enabled, defaultProxyId, proxies, rules, proxyChecks } = state;
+  await browser.storage.local.set({
+    [STORAGE_KEY]: {
+      enabled, defaultProxyId, rules, proxyChecks,
+      proxies: proxies.map(({ password, ...profile }) => profile)
+    }
+  });
 }
 
 function migrateState(raw) {
   const next = {
     ...cloneState(DEFAULT_STATE),
-    ...(raw ?? {})
+    enabled: Boolean(raw?.enabled),
+    defaultProxyId: raw?.defaultProxyId ?? null,
+    proxies: raw?.proxies ?? [],
+    proxyChecks: raw?.proxyChecks ?? {},
+    rules: raw?.rules ?? []
   };
 
   if ((!next.proxies || next.proxies.length === 0) && raw?.proxy?.host) {
@@ -56,8 +76,6 @@ function migrateState(raw) {
     Object.entries(next.proxyChecks ?? {}).map(([key, value]) => [key, normalizeProxyCheck(value)])
   );
   next.rules = (next.rules ?? []).map(normalizeRule);
-  next.tabHosts = next.tabHosts ?? {};
-  next.tabContexts = next.tabContexts ?? {};
 
   if (!next.proxies.some((proxy) => proxy.id === next.defaultProxyId)) {
     next.defaultProxyId = next.proxies[0]?.id ?? null;
@@ -70,61 +88,8 @@ export function makeId(prefix) {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
-export function normalizeHost(hostname) {
-  return String(hostname ?? "").trim().toLowerCase().replace(/\.$/, "");
-}
-
-export function tryGetHostname(url) {
-  if (!url) {
-    return "";
-  }
-
-  try {
-    return normalizeHost(new URL(url).hostname);
-  } catch {
-    return "";
-  }
-}
-
-export function tryGetPathname(url) {
-  if (!url) {
-    return "";
-  }
-
-  try {
-    return normalizePathPrefix(new URL(url).pathname);
-  } catch {
-    return "";
-  }
-}
-
-export function normalizePathPrefix(value) {
-  const raw = String(value ?? "").trim();
-
-  if (!raw || raw === "/") {
-    return "";
-  }
-
-  let path = raw;
-
-  try {
-    path = new URL(raw).pathname || "/";
-  } catch {
-    if (!path.startsWith("/")) {
-      path = `/${path}`;
-    }
-  }
-
-  path = path.trim();
-
-  if (!path.startsWith("/")) {
-    path = `/${path}`;
-  }
-
-  return path.replace(/\/+$/, "") || "";
-}
-
 export function normalizeProxy(proxy) {
+  const authEnabled = Boolean(proxy.authEnabled ?? proxy.username);
   const normalizedType =
     proxy.type === "http" || proxy.type === "https" || proxy.type === "socks" || proxy.type === "socks4"
       ? proxy.type
@@ -144,9 +109,9 @@ export function normalizeProxy(proxy) {
               ? 443
               : 1080)
       ) || (normalizedType === "http" ? 80 : normalizedType === "https" ? 443 : 1080),
-    authEnabled: Boolean(proxy.authEnabled ?? proxy.username),
-    username: String(proxy.username ?? "").trim(),
-    password: String(proxy.password ?? "")
+    authEnabled,
+    username: authEnabled ? String(proxy.username ?? "").trim() : "",
+    password: authEnabled && proxy.password != null ? String(proxy.password) : null
   };
 }
 
@@ -174,30 +139,4 @@ export function normalizeRule(rule) {
     proxyId: rule.proxyId ?? null,
     hosts: uniqueHosts
   };
-}
-let persistTimer = null;
-const PERSIST_DELAY_MS = 4000; // 4 секунды — можно подкрутить
-
-/**
- * Откладывает запись в storage.local.
- * Несколько вызовов подряд схлопываются в одну запись.
- */
-export function schedulePersist() {
-  if (persistTimer !== null) {
-    clearTimeout(persistTimer);
-  }
-
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    saveState().catch(console.error);
-  }, PERSIST_DELAY_MS);
-}
-
-/** Принудительная запись (когда действительно нужно сразу) */
-export async function flushPersist() {
-  if (persistTimer !== null) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-  await saveState();
 }

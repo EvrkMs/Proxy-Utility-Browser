@@ -1,0 +1,81 @@
+name: Firefox extension
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['[0-9]*', 'v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check release version
+        run: |
+          version=$(node -p "require('./manifest.json').version")
+          test "$version" = "$(node -p "require('./package.json').version")"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$version" = "${GITHUB_REF_NAME#v}"
+          fi
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - run: npm run lint
+      - uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795 # v1
+        id: firefox
+        with:
+          firefox-version: latest
+      - name: Test proxy routing in Firefox
+        run: npm run test:firefox
+        env:
+          FIREFOX_BINARY: ${{ steps.firefox.outputs.firefox-path }}
+      - run: npm run build
+      - name: Verify the packaged extension
+        run: |
+          archive=(web-ext-artifacts/*.zip)
+          test "${#archive[@]}" -eq 1
+          unzip -tq "${archive[0]}"
+          diff -u <(find manifest.json src _locales -type f | LC_ALL=C sort) \
+            <(unzip -Z1 "${archive[0]}" | sed '/\/$/d' | LC_ALL=C sort)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag'
+        with:
+          name: firefox-extension
+          path: web-ext-artifacts/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: firefox-extension
+          path: dist
+      - name: Attach the verified ZIP to the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.zip --verify-tag \
+              --title "Proxy Utility ${GITHUB_REF_NAME#v}" --generate-notes
+          fi

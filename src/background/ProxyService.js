@@ -8,7 +8,18 @@ import {
 
 const pendingProxyTests = new Map();
 const IP_CHECK_URL = "https://api.ipify.org";
-const IP_ADDRESS_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:]+$/i;
+function isIpAddress(text) {
+  if (typeof text !== "string") return false;
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(text)) {
+    return text.split(".").every(octet => Number(octet) <= 255);
+  }
+  if (!text.includes(":") || !/^[\da-f:.]+$/i.test(text)) return false;
+  try {
+    return new URL(`http://[${text}]/`).hostname.startsWith("[");
+  } catch {
+    return false;
+  }
+}
 
 export function getById(proxyId) {
   if (!proxyId) {
@@ -31,17 +42,11 @@ export function hasConfigured() {
   return getState().proxies.some((proxy) => proxy.host && Number(proxy.port));
 }
 
-export function getProxyForTestUrl(url) {
-  if (!url) {
-    return null;
-  }
-
-  try {
-    const testId = new URL(url).searchParams.get("proxy_browser_test");
-    return testId ? pendingProxyTests.get(testId) ?? null : null;
-  } catch {
-    return null;
-  }
+export function getProxyForTestRequest({ tabId, url, type }) {
+  const test = pendingProxyTests.get(tabId);
+  if (!test || type !== "main_frame" || test.url !== url) return null;
+  if (test.saved && getById(test.proxy.id) !== test.saved) return null;
+  return test.proxy;
 }
 
 export async function save(raw) {
@@ -51,7 +56,11 @@ export async function save(raw) {
     throw new Error("Proxy host and port are required.");
   }
 
-  const testResult = await testProxy(proxy);
+  const original = getById(proxy.id);
+  const testResult = await testProxy(proxy, false);
+  if (getById(proxy.id) !== original) {
+    throw new Error("Proxy profile changed during validation.");
+  }
 
   if (testResult.status === "error") {
     throw new Error(testResult.message || "Proxy validation failed.");
@@ -129,17 +138,15 @@ export function buildProxyInfo(proxy) {
   if (proxy.type === "socks" || proxy.type === "socks4") {
     proxyInfo.proxyDNS = true;
 
-    if (proxy.authEnabled && proxy.username) {
-      proxyInfo.username = proxy.username;
-      proxyInfo.password = proxy.password || "";
-    }
+    const credentials = getAuthCredentials(proxy);
+    if (credentials) Object.assign(proxyInfo, credentials);
   }
 
   return proxyInfo;
 }
 
 export function getAuthCredentials(proxy) {
-  if (!proxy?.authEnabled || !proxy.username) {
+  if (!proxy?.authEnabled || !proxy.username || proxy.password == null) {
     return undefined;
   }
 
@@ -149,23 +156,26 @@ export function getAuthCredentials(proxy) {
   };
 }
 
-export async function testProxy(rawProxy) {
+export async function testProxy(rawProxy, persistCheck = true) {
   const proxy = normalizeProxy(rawProxy ?? {});
-  const shouldPersist = Boolean(rawProxy?.id && getById(rawProxy.id));
+  const saved = getById(rawProxy?.id);
+  const shouldPersist = persistCheck && saved &&
+    ["type", "host", "port", "authEnabled", "username", "password"].every(key => saved[key] === proxy[key]);
 
   if (!proxy.host || !proxy.port) {
     throw new Error("Proxy host and port are required.");
   }
 
-  const testId = crypto.randomUUID();
-  const testUrl = `${IP_CHECK_URL}?proxy_browser_test=${encodeURIComponent(testId)}`;
+  const testUrl = `${IP_CHECK_URL}/?proxy_browser_test=${crypto.randomUUID()}`;
 
   try {
-    const directIp = await fetchIp(IP_CHECK_URL);
-    const proxyIp = await fetchIpThroughHiddenTab(testUrl, testId, proxy);
+    const [directIp, proxyIp] = await Promise.all([
+      fetchIp(IP_CHECK_URL).catch(() => ""),
+      fetchIpThroughHiddenTab(testUrl, proxy, saved)
+    ]);
 
-    if (!proxyIp) {
-      throw new Error("Не удалось получить IP через proxy.");
+    if (saved && getById(proxy.id) !== saved) {
+      throw new Error("Proxy profile changed during validation.");
     }
 
     const sameIpWarning = directIp && proxyIp && directIp === proxyIp;
@@ -179,7 +189,7 @@ export async function testProxy(rawProxy) {
       proxyIp
     });
 
-    if (shouldPersist) {
+    if (shouldPersist && getById(proxy.id) === saved) {
       await saveCheck(proxy.id, result);
     }
 
@@ -193,18 +203,16 @@ export async function testProxy(rawProxy) {
       proxyIp: ""
     });
 
-    if (shouldPersist) {
+    if (shouldPersist && getById(proxy.id) === saved) {
       await saveCheck(proxy.id, result);
     }
 
     return result;
-  } finally {
-    pendingProxyTests.delete(testId);
   }
 }
 
 async function fetchIp(url) {
-  const response = await fetch(url, { cache: "no-store" });
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(3000) });
 
   if (!response.ok) {
     throw new Error(`IP service returned ${response.status}.`);
@@ -212,107 +220,80 @@ async function fetchIp(url) {
 
   const ip = String(await response.text()).trim();
 
-  if (!ip) {
-    throw new Error("IP service returned an empty response.");
+  if (!isIpAddress(ip)) {
+    throw new Error("IP service returned an invalid address.");
   }
 
   return ip;
 }
 
-async function fetchIpThroughHiddenTab(url, testId, proxy) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let tabId = null;
-
-    const timeoutId = setTimeout(() => {
-      finishWithError(new Error("Timeout: proxy не ответил за 12 секунд."));
-    }, 12000);
-
-    const cleanup = () => {
-      clearTimeout(timeoutId);
-      browser.tabs.onUpdated.removeListener(onUpdated);
-      browser.webRequest.onErrorOccurred.removeListener(onErrorOccurred);
-      if (typeof tabId === "number") {
-        browser.tabs.remove(tabId).catch(() => {});
-      }
-      pendingProxyTests.delete(testId);
-    };
-
-    const finishWithResult = (value) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-
-    const finishWithError = (error) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-
-    const onErrorOccurred = (details) => {
-      if (details.tabId !== tabId) {
-        return;
-      }
-
-      finishWithError(new Error(details.error || "Не удалось подключиться через proxy."));
-    };
-
-    const onUpdated = async (updatedTabId, changeInfo) => {
-      if (updatedTabId !== tabId || changeInfo.status !== "complete") {
-        return;
-      }
-
-      try {
-        const [result] = await browser.tabs.executeScript(tabId, {
-          code: "document.body ? document.body.innerText.trim() : '';"
-        });
-
-        const ip = String(result ?? "").trim().split(/\s+/)[0];
-
-        if (!ip || !IP_ADDRESS_PATTERN.test(ip)) {
-          throw new Error(
-            "Тестовая вкладка не вернула корректный IP. Прокси недоступен или вернул ошибку."
-          );
+async function fetchIpThroughHiddenTab(url, proxy, saved) {
+  // Register the exact tab before navigation can generate a proxy challenge.
+  const tab = await browser.tabs.create({ url: "about:blank", active: false });
+  const tabId = tab.id;
+  pendingProxyTests.set(tabId, { url, proxy, saved });
+  let timeout;
+  let onUpdated;
+  let onCompleted;
+  let onError;
+  let onRemoved;
+  try {
+    return await new Promise((resolve, reject) => {
+      let verifiedRoute = false;
+      let observedIp;
+      const finish = () => {
+        if (verifiedRoute && observedIp) resolve(observedIp);
+      };
+      onCompleted = details => {
+        if (details.tabId !== tabId || details.url !== url) return;
+        const actual = details.proxyInfo;
+        if (details.statusCode !== 200 || actual?.host?.toLowerCase() !== proxy.host.toLowerCase() ||
+            actual.port !== proxy.port || actual.type !== proxy.type) {
+          reject(new Error("Firefox не подтвердил ответ через выбранный прокси."));
+          return;
         }
-
-        finishWithResult(ip);
-      } catch (error) {
-        finishWithError(error instanceof Error ? error : new Error(String(error)));
-      }
-    };
-
-    browser.tabs.onUpdated.addListener(onUpdated);
-    browser.webRequest.onErrorOccurred.addListener(onErrorOccurred, {
-      urls: ["<all_urls>"]
+        verifiedRoute = true;
+        finish();
+      };
+      onUpdated = async (id, change, currentTab) => {
+        if (id !== tabId || change.status !== "complete" || currentTab.url === "about:blank") return;
+        try {
+          if (currentTab.url !== url) throw new Error("Unexpected proxy test destination.");
+          const [ip] = await browser.tabs.executeScript(tabId, {
+            code: "document.body?.innerText.trim()"
+          });
+          if (!isIpAddress(ip)) {
+            throw new Error("Тестовая вкладка не вернула корректный IP.");
+          }
+          observedIp = ip;
+          finish();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      onError = details => {
+        if (details.tabId === tabId && details.url === url) reject(new Error(details.error));
+      };
+      onRemoved = id => {
+        if (id === tabId) reject(new Error("Proxy test tab closed."));
+      };
+      browser.tabs.onUpdated.addListener(onUpdated);
+      browser.tabs.onRemoved.addListener(onRemoved);
+      const filter = { urls: [`${IP_CHECK_URL}/*`], types: ["main_frame"] };
+      browser.webRequest.onCompleted.addListener(onCompleted, filter);
+      browser.webRequest.onErrorOccurred.addListener(onError, filter);
+      timeout = setTimeout(() => reject(new Error("Timeout: proxy не ответил за 12 секунд.")), 12000);
+      browser.tabs.update(tabId, { url }).catch(reject);
     });
-
-    pendingProxyTests.set(testId, proxy);
-
-    browser.tabs
-      .create({
-        url,
-        active: false
-      })
-      .then((tab) => {
-        if (typeof tab.id !== "number") {
-          throw new Error("Не удалось создать тестовую вкладку.");
-        }
-
-        tabId = tab.id;
-      })
-      .catch((error) => {
-        finishWithError(error instanceof Error ? error : new Error(String(error)));
-      });
-  });
+  } finally {
+    clearTimeout(timeout);
+    pendingProxyTests.delete(tabId);
+    browser.tabs.onUpdated.removeListener(onUpdated);
+    browser.tabs.onRemoved.removeListener(onRemoved);
+    browser.webRequest.onCompleted.removeListener(onCompleted);
+    browser.webRequest.onErrorOccurred.removeListener(onError);
+    await browser.tabs.remove(tabId).catch(() => {});
+  }
 }
 
 export async function saveCheck(proxyId, result) {

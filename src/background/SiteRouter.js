@@ -1,18 +1,11 @@
+import { getState, patchState, saveState, normalizeRule } from "./store.js";
 import {
-  getState,
-  patchState,
-  saveState,
-  schedulePersist,   // ← добавить
-  normalizeRule,
-  normalizeHost,
-  normalizePathPrefix,
-  tryGetHostname,
-  tryGetPathname
-} from "./store.js";
+  findRuleByTarget, getMatchKey, normalizeHost, normalizePathPrefix, tryGetHostname, tryGetPathname
+} from "../routing.js";
 
-function getMatchKey(hostname) {
-  return normalizeHost(hostname).replace(/^www\./, "");
-}
+const tabContexts = new Map();
+let cachedRules;
+let matchesByContext = new WeakMap();
 
 function getHostVariants(hostname) {
   const normalized = normalizeHost(hostname);
@@ -45,192 +38,68 @@ function isSameRuleHost(left, right) {
   return getMatchKey(left) === getMatchKey(right);
 }
 
-function matchesRuleHost(siteHost, ruleHost) {
-  const siteKey = getMatchKey(siteHost);
-  const ruleKey = getMatchKey(ruleHost);
-
-  if (!siteKey || !ruleKey) {
-    return false;
+export async function findMatchingRule(tabId) {
+  let context = tabContexts.get(tabId);
+  if (!context) {
+    // The extension may have started while this document was already open.
+    context = {};
+    tabContexts.set(tabId, context);
+    const initial = context;
+    initial.loading = browser.tabs.get(tabId).then(tab => {
+      initial.siteHost = tryGetHostname(tab.url);
+      initial.sitePath = tryGetPathname(tab.url);
+    }).catch(() => {
+      if (tabContexts.get(tabId) === initial) tabContexts.delete(tabId);
+    }).finally(() => { delete initial.loading; });
   }
-
-  return siteKey === ruleKey || siteKey.endsWith(`.${ruleKey}`);
-}
-
-function matchesRulePath(sitePath, pathPrefix) {
-  const normalizedSitePath = normalizePathPrefix(sitePath);
-  const normalizedPrefix = normalizePathPrefix(pathPrefix);
-
-  if (!normalizedPrefix) {
-    return true;
+  if (context.loading) {
+    await context.loading;
+    context = tabContexts.get(tabId);
+    if (!context) return null;
   }
-
-  return (
-    normalizedSitePath === normalizedPrefix ||
-    normalizedSitePath.startsWith(`${normalizedPrefix}/`)
-  );
-}
-
-function compareRuleSpecificity(left, right) {
-  return (right.pathPrefix?.length ?? 0) - (left.pathPrefix?.length ?? 0);
-}
-
-function findRuleByTarget(hostname, pathname = "") {
-  const normalizedHost = normalizeHost(hostname);
-  const normalizedPath = normalizePathPrefix(pathname);
-
-  if (!normalizedHost) {
-    return null;
+  const rules = getState().rules;
+  if (rules !== cachedRules) {
+    matchesByContext = new WeakMap();
+    cachedRules = rules;
   }
-
-  const matches = getState().rules.filter((rule) => {
-      if (!rule.enabled || !rule.matchHost) {
-        return false;
-      }
-
-      return (
-        matchesRuleHost(normalizedHost, rule.matchHost) &&
-        matchesRulePath(normalizedPath, rule.pathPrefix)
-      );
-    });
-
-  matches.sort(compareRuleSpecificity);
-  return matches[0] ?? null;
-}
-
-export function getTabContext(tabId) {
-  return getState().tabContexts[String(tabId)] ?? null;
-}
-
-export function findMatchingRule(tabId) {
-  const tabContext = getTabContext(tabId);
-  const siteHost = normalizeHost(tabContext?.siteHost);
-  const sitePath = normalizePathPrefix(tabContext?.sitePath);
-
-  if (!siteHost) {
-    return null;
+  if (!matchesByContext.has(context)) {
+    matchesByContext.set(context, findRuleByTarget(rules, context.siteHost, context.sitePath));
   }
-
-  return findRuleByTarget(siteHost, sitePath);
+  return matchesByContext.get(context);
 }
 
 export function findMatchingRuleForUrl(url) {
-  return findRuleByTarget(tryGetHostname(url), tryGetPathname(url));
-}
-
-export function rememberTabSite(tabId, url, resetHosts = false) {
-  if (tabId < 0) {
-    return;
-  }
-
-  const siteHost = tryGetHostname(url);
-  const sitePath = tryGetPathname(url);
-
-  if (!siteHost) {
-    return;
-  }
-
-  const state = getState();
-  const tabKey = String(tabId);
-
-  patchState({
-    tabHosts: {
-      ...state.tabHosts,
-      [tabKey]: resetHosts ? [] : state.tabHosts[tabKey] ?? []
-    },
-    tabContexts: {
-      ...state.tabContexts,
-      [tabKey]: {
-        siteHost,
-        sitePath
-      }
-    }
-  });
-
-  // больше не сохраняем на каждый запрос
-  schedulePersist();
-}
-
-export function onRequestSeen(tabId, url, type) {
-  if (tabId < 0) return;
-
-  const hostname = tryGetHostname(url);
-  if (!hostname) return;
-
-  const state = getState();
-  const tabKey = String(tabId);
-  const currentHosts = state.tabHosts[tabKey] ?? [];
-
-  // лимит
-  if (currentHosts.length >= 40 && type !== "main_frame") {
-    return;
-  }
-
-  // уже есть — ничего не делаем (дешёвая проверка без Set)
-  if (type !== "main_frame" && currentHosts.includes(hostname)) {
-    return;
-  }
-
-  const current = new Set(currentHosts);
-  current.add(hostname);
-
-  const nextTabContexts =
-    type === "main_frame"
-      ? {
-          ...state.tabContexts,
-          [tabKey]: {
-            siteHost: hostname,
-            sitePath: tryGetPathname(url)
-          }
-        }
-      : state.tabContexts;
-
-  patchState({
-    tabHosts: {
-      ...state.tabHosts,
-      [tabKey]: Array.from(current).sort()
-    },
-    tabContexts: nextTabContexts
-  });
-
-  schedulePersist();
-}
-
-export function onTabClosed(tabId) {
-  const state = getState();
-  const tabKey = String(tabId);
-  const nextHosts = { ...state.tabHosts };
-  const nextContexts = { ...state.tabContexts };
-
-  delete nextHosts[tabKey];
-  delete nextContexts[tabKey];
-
-  patchState({
-    tabHosts: nextHosts,
-    tabContexts: nextContexts
-  });
-
-  schedulePersist();
+  return findRuleByTarget(getState().rules, tryGetHostname(url), tryGetPathname(url));
 }
 
 export function onTabNavigated(tabId, url) {
-  rememberTabSite(tabId, url, true);
+  if (tabId < 0) return;
+  const siteHost = tryGetHostname(url);
+  const sitePath = tryGetPathname(url);
+  tabContexts.set(tabId, { siteHost, sitePath });
+  const { tabHosts } = getState();
+  if (tabHosts[tabId]) patchState({ tabHosts: { ...tabHosts, [tabId]: [] } });
 }
 
-export async function pruneClosedTabs() {
-  const tabs = await browser.tabs.query({});
-  const activeIds = new Set(tabs.map((tab) => String(tab.id)));
-  const state = getState();
+export function onRequestSeen({ tabId, url, type, incognito }) {
+  if (tabId < 0) return;
+  if (type === "main_frame") onTabNavigated(tabId, url);
+  if (incognito) return;
 
-  patchState({
-    tabHosts: Object.fromEntries(
-      Object.entries(state.tabHosts).filter(([id]) => activeIds.has(id))
-    ),
-    tabContexts: Object.fromEntries(
-      Object.entries(state.tabContexts).filter(([id]) => activeIds.has(id))
-    )
-  });
+  const { tabHosts } = getState();
+  const hosts = tabHosts[tabId] ?? [];
+  if (hosts.length >= 40) return;
+  const hostname = tryGetHostname(url);
+  if (hostname && !hosts.includes(hostname)) {
+    patchState({ tabHosts: { ...tabHosts, [tabId]: [...hosts, hostname].sort() } });
+  }
+}
 
-  await saveState();
+export function onTabClosed(tabId) {
+  tabContexts.delete(tabId);
+  const tabHosts = { ...getState().tabHosts };
+  delete tabHosts[tabId];
+  patchState({ tabHosts });
 }
 
 export async function addRuleFromTab(tabId, url) {
@@ -266,21 +135,12 @@ export async function addRuleFromTab(tabId, url) {
     );
   }
 
-  patchState({
-    rules: nextRules,
-    tabContexts: {
-      ...state.tabContexts,
-      [tabKey]: {
-        siteHost,
-        sitePath: tryGetPathname(url)
-      }
-    }
-  });
+  patchState({ rules: nextRules });
 
   await saveState();
 }
 
-export async function addManualRule(value) {
+function addManualRuleTo(nextRules, value) {
   const trimmed = String(value ?? "").trim();
   const parsedHost = tryGetHostname(trimmed);
   const parsedPath = tryGetPathname(trimmed);
@@ -295,9 +155,7 @@ export async function addManualRule(value) {
     throw new Error("Не удалось распознать сайт. Укажите домен или полный URL.");
   }
 
-  const state = getState();
-  const nextRules = [...state.rules];
-  const existing = nextRules.find(
+  const index = nextRules.findIndex(
     (rule) =>
       isSameRuleHost(rule.matchHost, siteHost) &&
       normalizePathPrefix(rule.pathPrefix) === pathPrefix
@@ -305,9 +163,12 @@ export async function addManualRule(value) {
   const hosts = [getMatchKey(siteHost)];
   const label = `${getMatchKey(siteHost)}${pathPrefix}`;
 
-  if (existing) {
-    existing.enabled = true;
-    existing.hosts = normalizeRuleHosts([...(existing.hosts ?? []), ...hosts], siteHost);
+  if (index >= 0) {
+    const existing = nextRules[index];
+    nextRules[index] = {
+      ...existing, enabled: true,
+      hosts: normalizeRuleHosts([...(existing.hosts ?? []), ...hosts], siteHost)
+    };
   } else {
     nextRules.unshift(
       normalizeRule({
@@ -319,17 +180,14 @@ export async function addManualRule(value) {
     );
   }
 
-  patchState({
-    rules: nextRules
-  });
-
-  await saveState();
 }
 
 export async function addManualRules(values) {
-  for (const value of values ?? []) {
-    await addManualRule(value);
-  }
+  if (!values?.length) return;
+  const rules = [...getState().rules];
+  for (const value of values) addManualRuleTo(rules, value);
+  patchState({ rules });
+  await saveState();
 }
 
 export async function removeRule(ruleId) {

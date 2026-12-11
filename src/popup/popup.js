@@ -542,6 +542,9 @@ function buildProxyCard(proxy, defaultProxyId) {
 
   if (proxy.id === defaultProxyId) meta.appendChild(badge(t("defaultBadge"), "badge-default"));
   if (proxy.authEnabled)          meta.appendChild(badge(t("authBadge"), "badge-auth"));
+  if (proxy.authEnabled && proxy.password == null) {
+    meta.appendChild(badge(t("passwordNeeded"), "badge-idle"));
+  }
 
   const checkStatus = proxy.check?.status ?? "idle";
   if (checkStatus === "success") meta.appendChild(badge(t("okBadge"), "badge-success"));
@@ -684,6 +687,10 @@ el.localeSelect?.addEventListener("change", async () => {
 
 el.proxyAuthEnabled.addEventListener("change", () => {
   el.authFields.classList.toggle("hidden", !el.proxyAuthEnabled.checked);
+  if (!el.proxyAuthEnabled.checked) {
+    el.proxyUsername.value = "";
+    el.proxyPassword.value = "";
+  }
 });
 
 el.extensionEnabled.addEventListener("change", async () => {
