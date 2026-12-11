@@ -79,15 +79,53 @@ test("disabling, deleting or replacing a profile revokes outstanding credentials
 test("a private navigation has a working route without shared or persistent history", async () => {
   const req = request({ incognito: true, url: "https://app.example/selected/private-only?value=private-only" });
   await route(req);
-  await browser.webRequest.onBeforeRequest.emit(req);
   const sub = request({ tabId: req.tabId, incognito: true, url: "https://cdn.example/", type: "script" });
   assert.deepEqual(await route(sub), [buildProxyInfo(profile), null]);
-  await browser.webRequest.onBeforeRequest.emit(sub);
   assert.equal(getState().lastProxyDecision, null);
-  assert.deepEqual(getState().tabHosts, {});
+  assert.equal("tabHosts" in getState(), false);
+  assert.deepEqual(await browser.webRequest.onBeforeRequest.emit(sub), []);
   await browser.tabs.onRemoved.emit(req.tabId);
   await saveState();
   assert.doesNotMatch(JSON.stringify(disk), /private-only|cdn\.example/);
+});
+
+test("tab selection overrides rules across sites and late requests, until cleared or closed", async () => {
+  const pinned = { ...profile, id: "pinned", name: "Tab proxy", host: "pinned.example" };
+  setState({ ...getState(), proxies: [profile, pinned] });
+  const id = tab();
+  const pin = proxyId => send("tab:setProxy", { tabId: id, proxyId });
+  const here = (url, type = "main_frame") => request({ tabId: id, url, type });
+  await pin(pinned.id);
+  const expected = [buildProxyInfo(pinned), null];
+  assert.deepEqual(await route(here("https://app.example/selected")), expected);
+  assert.deepEqual(await route(here("https://another.example/")), expected);
+  assert.deepEqual(await route(here("https://cdn.example/late", "xmlhttprequest")), expected);
+  assert.deepEqual(await route(request({ url: "https://another.example/" })), { type: "direct" });
+  assert.deepEqual(await route(request({ tabId: -1, type: "script" })), { type: "direct" });
+  const vm = resolveViewModel(await send("state:get"), { id, url: "https://another.example/" });
+  assert.equal(vm.tabProxyId, pinned.id);
+  assert.equal(vm.activeProxyName, pinned.name);
+  await send("extension:setEnabled", { enabled: false });
+  assert.deepEqual(await route(here("https://another.example/")), { type: "direct" });
+  assert.equal("tabProxyIds" in disk["proxy-browser-state"], false);
+  await send("extension:setEnabled", { enabled: true });
+  assert.deepEqual(await route(here("https://another.example/")), expected);
+  await pin(null);
+  assert.deepEqual(await route(here("https://app.example/selected")), [buildProxyInfo(profile), null]);
+  await pin(pinned.id);
+  await browser.tabs.onRemoved.emit(id);
+  assert.deepEqual(getState().tabProxyIds, {});
+  await pin(pinned.id);
+  await send("proxy:remove", { id: pinned.id });
+  assert.deepEqual(getState().tabProxyIds, {});
+  await assert.rejects(pin(pinned.id));
+});
+
+test("legacy rule host lists are migrated to a single site without keeping observations", async () => {
+  disk = { "proxy-browser-state": { rules: [{ id: "old", hosts: ["site.example", "old-cdn.example"] }] } };
+  await loadState();
+  assert.equal(getState().rules[0].matchHost, "site.example");
+  assert.doesNotMatch(JSON.stringify(disk), /old-cdn|"hosts"/);
 });
 
 test("subresources follow the top-level URL, including history changes and existing tabs", async () => {

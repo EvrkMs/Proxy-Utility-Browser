@@ -106,6 +106,9 @@ export async function remove(proxyId) {
   patchState({
     proxies: nextProxies,
     proxyChecks: nextChecks,
+    tabProxyIds: Object.fromEntries(
+      Object.entries(state.tabProxyIds).filter(([, id]) => id !== proxyId)
+    ),
     rules: nextRules,
     defaultProxyId:
       state.defaultProxyId === proxyId ? (nextProxies[0]?.id ?? null) : state.defaultProxyId,

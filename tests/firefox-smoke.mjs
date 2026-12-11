@@ -9,14 +9,23 @@ import webExt from "web-ext";
 const source = await fs.mkdtemp(join(tmpdir(), "proxy-utility-smoke-"));
 const origin = "http://proxy-utility-smoke.invalid";
 const page = "http://proxy-utility-page.invalid/";
+const nextPage = "http://proxy-utility-next.invalid/";
+const lateRequest = "http://proxy-utility-api.invalid/late";
 const profile = {
   id: "smoke", type: "http", host: "127.0.0.1", authEnabled: true,
   username: "fixture", password: "fixture-only"
 };
 const result = Promise.withResolvers();
+const displayedNewHost = Promise.withResolvers();
 let authenticatedRequests = 0;
 let routedPage = false;
+let routedLateRequest = false;
 const server = createServer(async (req, res) => {
+  if (req.url === "/popup-host-updated") {
+    displayedNewHost.resolve();
+    res.end();
+    return;
+  }
   if (req.method === "POST" && req.url === "/result") {
     let body = "";
     for await (const part of req) body += part;
@@ -24,7 +33,7 @@ const server = createServer(async (req, res) => {
     result.resolve(JSON.parse(body));
     return;
   }
-  if (new URL(req.url, origin).origin !== origin && req.url !== page) {
+  if (new URL(req.url, origin).origin !== origin && ![page, nextPage, lateRequest].includes(req.url)) {
     res.writeHead(404).end();
     return;
   }
@@ -35,6 +44,12 @@ const server = createServer(async (req, res) => {
   }
   authenticatedRequests++;
   if (req.url === page) routedPage = true;
+  if (req.url === nextPage) {
+    res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+    res.end(`<script>onload = () => setTimeout(() => fetch(${JSON.stringify(lateRequest)}, {mode:"no-cors"}), 200)</script>`);
+    return;
+  }
+  if (req.url === lateRequest) routedLateRequest = true;
   res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" }).end("192.0.2.1");
 });
 
@@ -50,6 +65,31 @@ try {
   await fs.writeFile(service, (await fs.readFile(service, "utf8")).replace(
     '"https://api.ipify.org"', JSON.stringify(origin)
   ));
+  // Drive the same selector the user operates, in a background copy of the popup.
+  await fs.appendFile(join(source, "src/popup/popup.js"), `
+    const select = document.getElementById("tab-proxy");
+    const heading = document.getElementById("current-site");
+    const headingObserver = new MutationObserver(() => {
+      if (heading.textContent === ${JSON.stringify(new URL(nextPage).hostname)}) {
+        headingObserver.disconnect();
+        fetch("http://127.0.0.1:${profile.port}/popup-host-updated");
+      }
+    });
+    headingObserver.observe(heading, {childList: true});
+    let selected = false;
+    const observer = new MutationObserver(() => {
+      if (select.disabled || !select.querySelector('option[value="smoke"]')) return;
+      if (!selected) {
+        selected = true;
+        select.value = "smoke";
+        select.dispatchEvent(new Event("change"));
+      } else if (select.value === "smoke") {
+        observer.disconnect();
+        browser.tabs.update(lastActiveTab.id, { url: ${JSON.stringify(nextPage)} });
+      }
+    });
+    observer.observe(select, { childList: true, attributes: true });
+  `);
   await fs.appendFile(join(source, "src/background/index.js"), `
     import { testProxy } from "./ProxyService.js";
     import { patchState } from "./store.js";
@@ -67,7 +107,14 @@ try {
           if (details.statusCode === 200 && details.proxyInfo?.port === profile.port) resolve();
           else reject(new Error("Unexpected route for ordinary tab"));
         }, {urls: [page], types: ["main_frame"]});
-        browser.tabs.create({url: page, active: false}).catch(reject);
+        browser.tabs.create({url: page, active: true}).catch(reject);
+      });
+      await new Promise((resolve, reject) => {
+        browser.webRequest.onCompleted.addListener(details => {
+          if (details.statusCode === 200 && details.proxyInfo?.port === profile.port) resolve();
+          else reject(new Error("Unexpected route for pinned tab after navigation"));
+        }, {urls: [${JSON.stringify(lateRequest)}]});
+        browser.tabs.create({url: browser.runtime.getURL("src/popup/popup.html"), active: false}).catch(reject);
       });
       return check;
     })
@@ -81,13 +128,16 @@ try {
     args: ["-headless"], startUrl: ["about:blank"], noReload: true, noInput: true,
     pref: { "dom.security.https_first": false, "network.proxy.type": 0, "network.trr.mode": 5 }
   });
-  timeout = setTimeout(() => result.reject(new Error("Firefox did not report a result")), 30000);
-  const check = await result.promise;
+  const deadline = new Promise((_, reject) => {
+    timeout = setTimeout(() => reject(new Error("Timed out waiting for Firefox routing or popup update")), 30000);
+  });
+  const [check] = await Promise.race([Promise.all([result.promise, displayedNewHost.promise]), deadline]);
   assert.equal(check.status, "success", check.message);
   assert.equal(check.proxyIp, "192.0.2.1");
   assert.ok(authenticatedRequests > 0);
   assert.ok(routedPage);
-  console.log("Firefox verified the proxy and routed an ordinary tab through the authenticated fixture.");
+  assert.ok(routedLateRequest);
+  console.log("Firefox verified the proxy, a site rule, and a popup-selected tab route across navigation and a late fetch.");
 } finally {
   clearTimeout(timeout);
   await runner?.exit();

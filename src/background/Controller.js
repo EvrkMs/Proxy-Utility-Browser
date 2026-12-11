@@ -36,10 +36,6 @@ function onAuthRequired(details) {
 
 export function registerBrowserListeners(ready) {
   const allUrls = { urls: ["<all_urls>"] };
-  browser.webRequest.onBeforeRequest.addListener(SiteRouter.onRequestSeen, {
-    ...allUrls,
-    types: ["main_frame", "sub_frame", "xmlhttprequest", "script", "websocket", "other"]
-  });
   browser.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (change.url || (change.status === "loading" && tab?.url)) {
       SiteRouter.onTabNavigated(tabId, change.url ?? tab.url);
@@ -53,30 +49,32 @@ export function registerBrowserListeners(ready) {
     const testProxy = ProxyService.getProxyForTestRequest(request);
     if (testProxy) return routeThrough(request, testProxy, true);
 
+    if (request.type === "main_frame") SiteRouter.onTabNavigated(request.tabId, request.url);
     if (!getState().enabled || !ProxyService.hasConfigured() || !tryGetHostname(request.url)) {
       return { type: "direct" };
     }
 
     let rule;
-    if (request.type === "main_frame") {
-      rule = SiteRouter.findMatchingRuleForUrl(request.url);
-    } else if (request.tabId >= 0) {
-      rule = await SiteRouter.findMatchingRule(request.tabId);
+    if (!getState().tabProxyIds[request.tabId]) {
+      if (request.type === "main_frame") {
+        rule = SiteRouter.findMatchingRuleForUrl(request.url);
+      } else if (request.tabId >= 0) {
+        rule = await SiteRouter.findMatchingRule(request.tabId);
+      }
     }
-    if (!rule || !getState().enabled) return { type: "direct" };
-
-    const proxy = ProxyService.getEffectiveForRule(rule);
-    if (!proxy) return { type: "direct" };
+    const pinned = ProxyService.getById(getState().tabProxyIds[request.tabId]);
+    const proxy = pinned ?? (rule && ProxyService.getEffectiveForRule(rule));
+    if (!proxy || !getState().enabled) return { type: "direct" };
     if (request.type === "main_frame" && !request.incognito) {
       patchState({
         lastProxyDecision: {
-          scope: "rule",
+          scope: pinned ? "tab" : "rule",
           url: request.url,
           tabId: request.tabId,
           proxyType: proxy.type,
           proxyHost: proxy.host,
           proxyPort: proxy.port,
-          matchedRuleHost: rule.matchHost,
+          matchedRuleHost: pinned ? "" : rule.matchHost,
           at: Date.now()
         },
         lastProxyError: ""
@@ -107,6 +105,18 @@ async function handleMessage(message) {
   switch (message?.type) {
     case "state:get":
       return getState();
+
+    case "tab:setProxy": {
+      const { tabId, proxyId } = message.payload ?? {};
+      if (!Number.isInteger(tabId) || tabId < 0) throw new Error("Invalid tab.");
+      await browser.tabs.get(tabId);
+      if (proxyId !== null && !ProxyService.getById(proxyId)) throw new Error("Proxy not found.");
+      const tabProxyIds = { ...getState().tabProxyIds };
+      if (proxyId === null) delete tabProxyIds[tabId];
+      else tabProxyIds[tabId] = proxyId;
+      patchState({ tabProxyIds });
+      return getState();
+    }
 
     case "extension:setEnabled":
       patchState({ enabled: Boolean(message.payload?.enabled) });
@@ -144,7 +154,7 @@ async function handleMessage(message) {
         throw new Error("Active tab not found.");
       }
 
-      await SiteRouter.addRuleFromTab(tab.id, tab.url);
+      await SiteRouter.addRuleFromTab(tab.url);
       return getState();
     }
 

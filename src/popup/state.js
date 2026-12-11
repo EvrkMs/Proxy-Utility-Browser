@@ -34,7 +34,7 @@ export function resolveViewModel(rawState, activeTab) {
     defaultProxyId,
     enabled,
     lastProxyError,
-    tabHosts,
+    tabProxyIds,
     proxyChecks = {}
   } = rawState;
 
@@ -42,10 +42,8 @@ export function resolveViewModel(rawState, activeTab) {
   const activeHostname = tryGetHostname(activeTab?.url);
   const activePathname = tryGetPathname(activeTab?.url);
   const activeRule = findRuleByTarget(rules, activeHostname, activePathname);
-  const activeProxy = activeRule
-    ? getEffectiveProxy(proxies, defaultProxyId, activeRule)
-    : getDefaultProxy(proxies, defaultProxyId);
-  const seenHosts = activeTabId != null ? (tabHosts[String(activeTabId)] ?? []) : [];
+  const pinnedProxy = getProxyById(proxies, tabProxyIds[activeTabId]);
+  const activeProxy = pinnedProxy ?? (activeRule && getEffectiveProxy(proxies, defaultProxyId, activeRule));
 
   return {
     enabled,
@@ -76,6 +74,6 @@ export function resolveViewModel(rawState, activeTab) {
     activeRule: activeRule ? resolveRule(activeRule, proxies, defaultProxyId) : null,
     activeRuleSiteHost: activeRule?.matchHost ?? null,
     activeProxyName: activeProxy?.name ?? null,
-    suggestedHosts: Array.from(new Set([activeHostname, ...seenHosts].filter(Boolean)))
+    tabProxyId: pinnedProxy?.id ?? null
   };
 }

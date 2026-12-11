@@ -10,7 +10,7 @@ export const DEFAULT_STATE = {
   lastProxyError: "",
   lastProxyDecision: null,
   rules: [],
-  tabHosts: {}
+  tabProxyIds: {}
 };
 
 let state = cloneState(DEFAULT_STATE);
@@ -34,10 +34,10 @@ export function patchState(patch) {
 export async function loadState() {
   const stored = await browser.storage.local.get(STORAGE_KEY);
   const raw = stored[STORAGE_KEY];
-  state = { ...migrateState(raw), tabHosts: state.tabHosts };
+  state = migrateState(raw);
   // Remove legacy passwords and browsing diagnostics from disk on upgrade.
   if (raw && (raw.proxy || raw.tabHosts || raw.tabContexts || "lastProxyDecision" in raw ||
-      raw.proxies?.some(proxy => "password" in proxy))) {
+      raw.proxies?.some(proxy => "password" in proxy) || raw.rules?.some(rule => rule.hosts))) {
     saveState().catch(error => {
       patchState({ lastProxyError: browser.i18n.getMessage("migrationWriteFailed") });
       console.error(error);
@@ -126,8 +126,7 @@ export function normalizeProxyCheck(check) {
 }
 
 export function normalizeRule(rule) {
-  const uniqueHosts = Array.from(new Set((rule.hosts ?? []).map(normalizeHost).filter(Boolean)));
-  const matchHost = normalizeHost(rule.matchHost ?? uniqueHosts[0] ?? "");
+  const matchHost = normalizeHost(rule.matchHost ?? rule.hosts?.find(host => normalizeHost(host)));
   const pathPrefix = normalizePathPrefix(rule.pathPrefix);
 
   return {
@@ -136,7 +135,6 @@ export function normalizeRule(rule) {
     enabled: rule.enabled !== false,
     matchHost,
     pathPrefix,
-    proxyId: rule.proxyId ?? null,
-    hosts: uniqueHosts
+    proxyId: rule.proxyId ?? null
   };
 }

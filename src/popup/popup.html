@@ -60,6 +60,10 @@
 
           <!-- main actions -->
           <div id="home-actions" class="home-actions">
+            <label class="field" for="tab-proxy">
+              <span class="field-lbl" data-i18n="tabProxyLabel">Proxy for this tab until closed</span>
+              <select id="tab-proxy"></select>
+            </label>
             <button id="add-current-site" class="btn btn-primary wide" type="button" data-i18n="addCurrentSiteButton">
               + Add site to rules
             </button>
@@ -67,11 +71,6 @@
             <div class="info-block">
               <span class="label-micro" data-i18n="defaultProxyLabel">DEFAULT PROXY</span>
               <p id="active-proxy-label" class="info-val">—</p>
-            </div>
-
-            <div class="info-block">
-              <span class="label-micro" data-i18n="observedHostsLabel">OBSERVED HOSTS</span>
-              <ul id="suggested-hosts" class="chip-list"></ul>
             </div>
 
             <div id="proxy-error-card" class="alert-block alert-error hidden">

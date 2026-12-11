@@ -105,7 +105,7 @@ const el = {
   proxyErrorText:   document.getElementById("proxy-error-text"),
   proxyDecisionCard:document.getElementById("proxy-decision-card"),
   proxyDecisionText:document.getElementById("proxy-decision-text"),
-  suggestedHosts:   document.getElementById("suggested-hosts"),
+  tabProxy:         document.getElementById("tab-proxy"),
   templateList:     document.getElementById("template-list"),
   manualRuleForm:   document.getElementById("manual-rule-form"),
   manualRuleHost:   document.getElementById("manual-rule-host"),
@@ -242,23 +242,22 @@ function startProxyEdit(proxy) {
 
 /* ── State helpers ──────────────────────────────────── */
 let lastActiveTab = null;
+let lastState = null;
 
-async function fetchViewModel() {
-  const [rawState, tabs] = await Promise.all([
-    browser.runtime.sendMessage({ type: "state:get" }),
-    browser.tabs.query({ active: true, currentWindow: true }),
-  ]);
-  lastActiveTab = tabs[0] ?? null;
-  return resolveViewModel(rawState, lastActiveTab);
-}
+browser.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (tabId !== lastActiveTab?.id || change.url === undefined) return;
+  lastActiveTab = tab;
+  if (lastState) renderSiteCard(resolveViewModel(lastState, tab));
+}, { properties: ["url"] });
 
 function resolveViewModelSync(rawState) {
+  lastState = rawState;
   return resolveViewModel(rawState, lastActiveTab);
 }
 
 async function refresh() {
-  const vm = await fetchViewModel();
-  render(vm);
+  const rawState = await browser.runtime.sendMessage({ type: "state:get" });
+  render(resolveViewModelSync(rawState));
 }
 
 async function initializeLocale() {
@@ -272,17 +271,24 @@ async function initializeLocale() {
 }
 
 /* ── Render ─────────────────────────────────────────── */
+function renderSiteCard(vm) {
+  el.currentSite.textContent = vm.activeTab?.hostname || t("noActiveTab");
+  if (!vm.enabled) el.currentMode.textContent = t("proxyDisabled");
+  else if (vm.tabProxyId) el.currentMode.textContent = t("proxyWithName", vm.activeProxyName);
+  else if (vm.activeRuleId) {
+    el.currentMode.textContent = t("routeMode", [vm.activeProxyName || t("defaultProxyFallback"), formatRuleTarget(vm.activeRule)]);
+  } else el.currentMode.textContent = t("noRuleForSite");
+  el.siteCard.classList.toggle("is-proxied", Boolean(vm.activeProxyName && vm.enabled));
+}
+
 function render(vm) {
-  // Header toggle
   el.extensionEnabled.checked = Boolean(vm.enabled && vm.hasProxy);
   el.extensionEnabled.disabled = !vm.hasProxy;
-
-  // Site card
-  el.currentSite.textContent = vm.activeTab?.hostname || t("noActiveTab");
-  el.currentMode.textContent = vm.activeRuleId
-    ? t("routeMode", [vm.activeProxyName || t("defaultProxyFallback"), formatRuleTarget(vm.activeRule)])
-    : t("noRuleForSite");
-  el.siteCard.classList.toggle("is-proxied", Boolean(vm.activeRuleId && vm.enabled));
+  renderSiteCard(vm);
+  el.tabProxy.replaceChildren(new Option(t("followSiteRules"), ""));
+  for (const proxy of vm.proxies) el.tabProxy.add(new Option(proxy.name, proxy.id));
+  el.tabProxy.value = vm.tabProxyId ?? "";
+  el.tabProxy.disabled = vm.activeTab?.id == null || !vm.hasProxy;
 
   // Home actions visibility
   el.noProxyState.classList.toggle("hidden", vm.hasProxy);
@@ -301,7 +307,6 @@ function render(vm) {
   el.proxyDecisionCard.classList.toggle("hidden", !vm.lastProxyDecision);
   el.proxyDecisionText.textContent = formatProxyDecision(vm.lastProxyDecision);
 
-  renderSuggestedHosts(vm.suggestedHosts);
   renderTemplates();
   renderRules(vm.rules, vm.proxies);
   renderProxies(vm.proxies, vm.defaultProxyId);
@@ -347,23 +352,6 @@ function renderTemplates() {
 
     card.append(meta, addButton);
     el.templateList.appendChild(card);
-  }
-}
-
-function renderSuggestedHosts(hosts) {
-  el.suggestedHosts.textContent = "";
-  if (!hosts.length) {
-    const li = document.createElement("li");
-    li.className = "chip-empty";
-    li.textContent = t("nothingObserved");
-    el.suggestedHosts.appendChild(li);
-    return;
-  }
-  for (const host of hosts) {
-    const li = document.createElement("li");
-    li.className = "chip";
-    li.textContent = host;
-    el.suggestedHosts.appendChild(li);
   }
 }
 
@@ -675,6 +663,20 @@ for (const btn of el.tabButtons) {
 }
 
 el.goToAddProxy.addEventListener("click", () => switchTab("proxies"));
+
+el.tabProxy.addEventListener("change", async () => {
+  const tabId = lastActiveTab?.id;
+  if (tabId == null) return;
+  el.tabProxy.disabled = true;
+  try {
+    const raw = await browser.runtime.sendMessage({
+      type: "tab:setProxy", payload: { tabId, proxyId: el.tabProxy.value || null }
+    });
+    render(resolveViewModelSync(raw));
+  } catch (error) {
+    try { await refresh(); } finally { setStatus(error.message || t("genericError"), true); }
+  }
+});
 
 el.localeSelect?.addEventListener("change", async () => {
   const override = el.localeSelect.value || "auto";
